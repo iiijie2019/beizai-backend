@@ -2,11 +2,24 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import OpenAI from 'openai';
 import { GenerateRouteDto } from './dto/chat.dto';
-import { SYSTEM_PROMPT } from './prompts';
+import { RESPONSE_SCHEMA, SYSTEM_PROMPT } from './prompts';
+import { ChatMessage, normalizeAiContent, parseAiMessages } from './chat-response';
+import { buildTravelInfo, TravelInfoPayload } from './travel-info';
 
-export interface ChatMessage {
-  type: 'text' | 'choice' | 'result';
-  payload: any;
+export type { ChatMessage } from './chat-response';
+
+const FALLBACK_TEXT = '这次的路线信息我没能整理好，麻烦再说一次想去哪、玩几天，我重新帮你安排～';
+const ERROR_TEXT = '背仔熊稍忙，这次没能连上规划服务，请稍等一下再试～';
+
+/** 判定是否属于「接口不支持该 response_format」类错误，需要降级重试 */
+function isFormatUnsupported(error: unknown): boolean {
+  const err = error as any;
+  const message = String(err?.message || err?.error?.message || '');
+  const code = String(err?.status || err?.statusCode || err?.code || '');
+  return (
+    code === '400' ||
+    /response_format|json_schema|json_object|unsupported|not supported|invalid_request/i.test(message)
+  );
 }
 
 @Injectable()
@@ -19,39 +32,164 @@ export class ChatService {
     this.client = new OpenAI({
       apiKey: this.config.get<string>('DEEPSEEK_API_KEY'),
       baseURL: this.config.get<string>('DEEPSEEK_BASE_URL') || 'https://api.deepseek.com/v1',
+      timeout: 60_000,
+      maxRetries: 1,
     });
     this.model = this.config.get<string>('DEEPSEEK_MODEL') || 'deepseek-flash';
   }
 
+  /**
+   * 生成对话消息。
+   * 保证永远返回可渲染的 ChatMessage[]，绝不把异常或原始 JSON 抛给前端。
+   */
   async generate(dto: GenerateRouteDto): Promise<ChatMessage[]> {
-    const userContent = this.buildUserContent(dto);
+    try {
+      return await this.generateSafe(dto);
+    } catch (error: any) {
+      this.logger.error(`AI 服务调用失败: ${error?.message || error}`);
+      return [{ type: 'text', payload: { text: ERROR_TEXT } }];
+    }
+  }
+
+  private async generateSafe(dto: GenerateRouteDto): Promise<ChatMessage[]> {
+    const r = dto.requirement;
+    const destination = r?.location || r?.destination || dto.userInput || '';
+    // 先查询出行参考信息（含天气，超时 4s 自动降级），再注入 AI 上下文
+    // 日期优先取结构化选择，其次从用户自由输入中解析
+    const travelInfo = await buildTravelInfo(r?.date || dto.userInput, destination, r?.days);
 
     const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
       { role: 'system', content: SYSTEM_PROMPT },
+      ...(dto.history || []).map((h) => ({ role: h.role as 'user' | 'assistant', content: h.content })),
+      { role: 'user', content: this.buildUserContent(dto, travelInfo) },
     ];
 
-    // 拼接历史对话（只取 text 类型的纯文本，避免 structured payload 干扰）
-    for (const h of dto.history || []) {
-      messages.push({ role: h.role, content: h.content });
+    const raw = await this.callWithFallback(messages);
+    if (!raw) {
+      return [{ type: 'text', payload: { text: ERROR_TEXT } }];
     }
-    messages.push({ role: 'user', content: userContent });
 
-    this.logger.log(`调用 DeepSeek (${this.model}) 生成路线...`);
+    const parsed = parseAiMessages(raw);
+    if (parsed.length) {
+      // 模型偶尔声称"信息已齐全"却只回一句开场白，补一次强制输出 result 的重试
+      if (this.needsResultRetry(parsed, dto)) {
+        const retryMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+          {
+            role: 'system',
+            content: `${SYSTEM_PROMPT}\n\n# 特别要求\n上一次回复只给了开场白，漏掉了路线。本次必须在 messages 中同时输出 1 条 text 开场白和 1 条完整 result（含 title、summary、totalDays、travelMode、days、tips）。`,
+          },
+          ...messages.slice(1),
+        ];
+        const retryRaw = await this.callWithFallback(retryMessages);
+        if (retryRaw) {
+          const retryParsed = parseAiMessages(retryRaw);
+          if (retryParsed.some((m) => m.type === 'result')) {
+            return this.withTravelInfo(retryParsed, travelInfo);
+          }
+        }
+      }
+      return this.withTravelInfo(parsed, travelInfo);
+    }
 
-    const response = await this.client.chat.completions.create({
-      model: this.model,
-      messages,
-      temperature: 0.7,
-      max_tokens: 4000,
-      // 不使用 response_format:json_object —— 它要求顶层是对象，
-      // 与本 prompt 要求的顶层数组冲突，会导致模型偶发返回包裹对象或格式异常。
-    });
+    // 输出较长或被字段校验拦掉时，要求模型精简重试一次，尽量救回完整路线
+    if (raw.length > 800) {
+      this.logger.warn('输出可能被截断或字段不合规，尝试精简重试一次');
+      const retryMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+        { role: 'system', content: `${SYSTEM_PROMPT}\n\n# 特别要求\n上次回复太长被截断，本次务必大幅精简：每天最多 3 个活动，备注可省略，总字数控制在 1200 字以内。` },
+        ...messages.slice(1),
+      ];
+      const retryRaw = await this.callWithFallback(retryMessages);
+      if (retryRaw) {
+        const retryParsed = parseAiMessages(retryRaw);
+        if (retryParsed.length) return this.withTravelInfo(retryParsed, travelInfo);
+      }
+    }
 
-    const raw = response.choices[0]?.message?.content || '[]';
-    return this.parseMessages(raw);
+    // 最后兜底：若模型输出的是自然语言而非 JSON，直接当聊天气泡展示；否则给友好提示
+    const friendly = this.extractPlainText(raw);
+    if (friendly) return [{ type: 'text', payload: { text: friendly } }];
+
+    this.logger.warn(`消息解析失败，已降级为提示语。原始内容前 1200 字: ${raw.slice(0, 1200)}`);
+    return [{ type: 'text', payload: { text: FALLBACK_TEXT } }];
   }
 
-  private buildUserContent(dto: GenerateRouteDto): string {
+  /** 判断是否属于「信息已齐全却只回了纯文本」的漏出路线场景 */
+  private needsResultRetry(parsed: ChatMessage[], dto: GenerateRouteDto): boolean {
+    if (parsed.length !== 1 || parsed[0].type !== 'text') return false;
+    const text = parsed[0].payload.text;
+    const r = dto.requirement;
+    const hasCore = Boolean((r?.destination || r?.location) && r?.days && r?.travelMode);
+    const claimsDone = /信息齐全|已齐全|安排好|已安排|路线已|行程已|信息都|规划好|按.{0,20}安排|ready|arranged|planned/i.test(text);
+    return hasCore || claimsDone;
+  }
+
+  /** 生成完整路线时，附带系统查询到的出行参考信息卡片（跟随 result 一起出现） */
+  private withTravelInfo(messages: ChatMessage[], info: TravelInfoPayload | null): ChatMessage[] {
+    if (!info || !messages.some((m) => m.type === 'result')) return messages;
+    const out: ChatMessage[] = [];
+    let inserted = false;
+    for (const m of messages) {
+      if (!inserted && m.type === 'result') {
+        out.push({ type: 'info', payload: info });
+        inserted = true;
+      }
+      out.push(m);
+    }
+    return out;
+  }
+
+  /**
+   * 结构化输出三级降级：
+   *  1. json_schema (strict) —— 最强约束，锁定 {"messages":[{type,payload}]}
+   *  2. json_object          —— 兼容仅支持 JSON 模式的模型
+   *  3. 不传 response_format —— 兼容完全不支持该参数的接口，靠 prompt + 解析兜底
+   */
+  private async callWithFallback(
+    messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[],
+  ): Promise<string | null> {
+    const modes: Array<OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming['response_format']> = [
+      { type: 'json_schema', json_schema: { name: 'beizai_reply', strict: true, schema: RESPONSE_SCHEMA } },
+      { type: 'json_object' },
+      undefined,
+    ];
+
+    for (let i = 0; i < modes.length; i++) {
+      try {
+        this.logger.log(`调用 DeepSeek (${this.model})，格式模式 ${i + 1}/${modes.length}`);
+        const params: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
+          model: this.model,
+          messages,
+          temperature: 0.2,
+          max_tokens: 8192,
+        };
+        if (modes[i]) params.response_format = modes[i];
+
+        const response = await this.client.chat.completions.create(params);
+        return normalizeAiContent(response.choices[0]?.message?.content);
+      } catch (error: any) {
+        if (i < modes.length - 1 && isFormatUnsupported(error)) {
+          this.logger.warn(`格式模式 ${i + 1} 不被支持，自动降级: ${String(error?.message || error).slice(0, 180)}`);
+          continue;
+        }
+        throw error;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 只在原始输出明显是自然语言（非 JSON 残片）时才作为文本展示，
+   * 避免把半截 JSON 或结构化 JSON 字符串直接丢给用户。
+   */
+  private extractPlainText(raw: string): string | null {
+    const text = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    if (!text || text.length < 2) return null;
+    if (/^[\[{]/.test(text) || /"[a-zA-Z_]+"\s*:/.test(text)) return null;
+    if (/[{}[\]]/.test(text) && text.length > 120) return null;
+    return text.slice(0, 500);
+  }
+
+  private buildUserContent(dto: GenerateRouteDto, travelInfo: TravelInfoPayload | null): string {
     const r = dto.requirement;
     const parts: string[] = [];
 
@@ -72,142 +210,12 @@ export class ChatService {
       }
     }
 
-    if (dto.userInput) {
-      parts.push(`用户补充说：${dto.userInput}`);
+    if (dto.userInput) parts.push(`用户补充说：${dto.userInput}`);
+    if (travelInfo?.summaryLines?.length) {
+      parts.push('', '# 出行参考信息（系统实时查询，请据此制定计划）', ...travelInfo.summaryLines);
     }
-
-    if (!parts.length) parts.push('用户还没提供任何信息，请友好地引导他填写出行需求。');
+    if (!parts.length) parts.push('用户还没提供任何信息，请友好地引导他补充出行需求。');
 
     return parts.join('\n');
-  }
-
-  /**
-   * 解析 AI 返回的 JSON。
-   * 兼容多种形态：
-   *  1. 直接数组 [...]
-   *  2. 包裹对象 {"messages": [...]} / {"result": [...]} / {"data": [...]}
-   *  3. 带 ```json 代码块或前后说明文字
-   *  4. 消息 payload 是 JSON 字符串（二次编码）
-   * 降级时绝不把原始 JSON 暴露给用户。
-   */
-  private parseMessages(raw: string): ChatMessage[] {
-    let cleaned = (raw || '').trim();
-    // 去掉 markdown 代码块
-    if (cleaned.startsWith('```')) {
-      cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-    }
-
-    // 提取字符串中最外层的 JSON（兼容前后夹带说明文字）
-    const extracted = this.extractJson(cleaned);
-    let arr: any[] = [];
-
-    if (extracted) {
-      try {
-        const parsed = JSON.parse(extracted);
-        if (Array.isArray(parsed)) {
-          arr = parsed;
-        } else if (parsed && typeof parsed === 'object') {
-          // 常见包裹键
-          const wrapped = parsed.messages ?? parsed.data ?? parsed.result ?? parsed.results;
-          if (Array.isArray(wrapped)) {
-            arr = wrapped;
-          } else if (parsed.type && parsed.payload) {
-            arr = [parsed];
-          }
-        }
-      } catch {
-        // 解析失败继续走降级
-      }
-    }
-
-    // 归一化每条消息，处理二次编码的 payload
-    const valid: ChatMessage[] = [];
-    for (const m of arr) {
-      if (!m || typeof m !== 'object') continue;
-      let type = String(m.type || '').toLowerCase();
-      let payload = m.payload;
-      // payload 若是字符串，尝试再解析一次
-      if (typeof payload === 'string') {
-        try { payload = JSON.parse(payload); } catch { payload = { text: payload }; }
-      }
-      if (!payload || typeof payload !== 'object') continue;
-      // 未知类型按 text 处理，取常见文本字段
-      if (!['text', 'choice', 'result'].includes(type)) {
-        type = 'text';
-        payload = { text: payload.text ?? payload.question ?? payload.message ?? JSON.stringify(payload) };
-      }
-      // text 类型保证有 text 字段，且不是一整段 JSON
-      if (type === 'text') {
-        let text = String(payload.text ?? '');
-        if (this.looksLikeJson(text)) {
-          const inner = this.tryParseTextMessage(text);
-          text = inner || '（收到一条无法解析的消息，请重试）';
-        }
-        if (!text) continue;
-        payload = { text };
-      }
-      // choice 类型保证字段完整
-      if (type === 'choice') {
-        const question = String(payload.question ?? payload.text ?? '请补充以下信息');
-        const options = Array.isArray(payload.options)
-          ? payload.options
-              .filter((o: any) => o && (o.value !== undefined || o.label !== undefined))
-              .map((o: any) => ({
-                value: String(o.value ?? o.label ?? ''),
-                label: String(o.label ?? o.value ?? ''),
-              }))
-          : [];
-        if (!options.length) continue;
-        payload = { question, options };
-      }
-      valid.push({ type: type as ChatMessage['type'], payload });
-    }
-
-    if (valid.length) return valid;
-
-    // 降级：给一句友好提示，绝不把原始 JSON 展示给用户
-    this.logger.warn(`消息解析失败，已降级为提示语。原始内容前 200 字: ${cleaned.slice(0, 200)}`);
-    return [{ type: 'text', payload: { text: '抱歉，这次的路线信息格式有点乱，我没能整理好。请再说一次你的出行需求，我来重新规划～' } }];
-  }
-
-  /** 从字符串中截取最外层的 JSON（数组或对象） */
-  private extractJson(s: string): string | null {
-    const firstArr = s.indexOf('[');
-    const firstObj = s.indexOf('{');
-    let start = -1;
-    let open = '';
-    let close = '';
-    if (firstArr >= 0 && (firstObj < 0 || firstArr < firstObj)) {
-      start = firstArr; open = '['; close = ']';
-    } else if (firstObj >= 0) {
-      start = firstObj; open = '{'; close = '}';
-    }
-    if (start < 0) return null;
-    // 从后往前找匹配的闭合符，取最长的一段
-    const end = s.lastIndexOf(close);
-    if (end <= start) return null;
-    return s.slice(start, end + 1);
-  }
-
-  /** 判断文本是否整体是一段 JSON */
-  private looksLikeJson(text: string): boolean {
-    const t = text.trim();
-    return (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'));
-  }
-
-  /** 尝试把形如 JSON 的文本还原成可读文字 */
-  private tryParseTextMessage(text: string): string | null {
-    try {
-      const p = JSON.parse(text);
-      if (p && typeof p === 'object') {
-        // 是单条消息对象
-        if (p.type === 'text' && p.payload?.text) return String(p.payload.text);
-        if (p.question) return String(p.question);
-        if (p.text) return String(p.text);
-      }
-    } catch {
-      return null;
-    }
-    return null;
   }
 }

@@ -1,5 +1,6 @@
 import { Body, Controller, Post, Get } from '@nestjs/common';
-import { ChatService, ChatMessage } from './chat.service';
+import { ChatService } from './chat.service';
+import type { ChatMessage } from './chat-response';
 import { GenerateRouteDto } from './dto/chat.dto';
 
 @Controller()
