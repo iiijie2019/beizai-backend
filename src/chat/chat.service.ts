@@ -5,6 +5,7 @@ import { GenerateRouteDto } from './dto/chat.dto';
 import { RESPONSE_SCHEMA, SYSTEM_PROMPT } from './prompts';
 import { ChatMessage, normalizeAiContent, parseAiMessages } from './chat-response';
 import { buildTravelInfo, TravelInfoPayload } from './travel-info';
+import { extractDestination, extractDestinationFromHistory } from './destination';
 
 export type { ChatMessage } from './chat-response';
 
@@ -53,7 +54,14 @@ export class ChatService {
 
   private async generateSafe(dto: GenerateRouteDto): Promise<ChatMessage[]> {
     const r = dto.requirement;
-    const destination = r?.location || r?.destination || dto.userInput || '';
+    // 目的地优先级：已确认的结构化字段 > 当前自由输入 > 历史对话
+    // 防止多轮选择把首句提到的目的地挤出上下文后被重复追问
+    const destination =
+      r?.destination ||
+      r?.location ||
+      extractDestination(dto.userInput) ||
+      extractDestinationFromHistory(dto.history) ||
+      '';
     // 先查询出行参考信息（含天气，超时 4s 自动降级），再注入 AI 上下文
     // 日期优先取结构化选择，其次从用户自由输入中解析
     const travelInfo = await buildTravelInfo(r?.date || dto.userInput, destination, r?.days);
@@ -61,7 +69,7 @@ export class ChatService {
     const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
       { role: 'system', content: SYSTEM_PROMPT },
       ...(dto.history || []).map((h) => ({ role: h.role as 'user' | 'assistant', content: h.content })),
-      { role: 'user', content: this.buildUserContent(dto, travelInfo) },
+      { role: 'user', content: this.buildUserContent(dto, travelInfo, destination) },
     ];
 
     const raw = await this.callWithFallback(messages);
@@ -189,9 +197,17 @@ export class ChatService {
     return text.slice(0, 500);
   }
 
-  private buildUserContent(dto: GenerateRouteDto, travelInfo: TravelInfoPayload | null): string {
+  private buildUserContent(
+    dto: GenerateRouteDto,
+    travelInfo: TravelInfoPayload | null,
+    destination: string,
+  ): string {
     const r = dto.requirement;
     const parts: string[] = [];
+
+    if (destination && !r?.destination && !r?.location) {
+      parts.push('对话中已确认的目的地（禁止再次追问）：', `- 目的地: ${destination}`);
+    }
 
     if (r) {
       const fields: [string, any][] = [

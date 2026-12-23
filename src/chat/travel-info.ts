@@ -81,7 +81,7 @@ const CITY_COORDS: Record<string, [number, number]> = {
   太原: [37.8706, 112.5489], 石家庄: [38.0428, 114.5149], 无锡: [31.4912, 120.3119],
   宁波: [29.8683, 121.544], 温州: [27.9944, 120.6994], 洛阳: [34.6197, 112.454],
   开封: [34.7971, 114.3079], 扬州: [32.3936, 119.4129], 镇江: [32.1879, 119.4251],
-  常州: [31.8113, 119.974], 南通: [31.9802, 120.8943], 泉州: [24.8741, 118.6757],
+  常州: [31.8113, 119.974], 常熟: [31.6545, 120.7458], 南通: [31.9802, 120.8943], 泉州: [24.8741, 118.6757],
   珠海: [22.271, 113.5767], 佛山: [23.0218, 113.1219], 东莞: [23.0207, 113.7518],
   潮州: [23.6569, 116.6226], 汕头: [23.3541, 116.6818], 景德镇: [29.2688, 117.1784],
   婺源: [29.2499, 117.8615], 乌镇: [30.7446, 120.4887], 西塘: [30.9457, 120.8883],
@@ -235,10 +235,13 @@ function findHolidays(range: DateRange): HolidayHit[] {
   return HOLIDAYS.filter((h) => h.start <= range.end && h.end >= range.start).map((h) => ({ ...h }));
 }
 
-/** 查找目的地坐标：先精确匹配，再包含匹配 */
+/** 山名/景区到中心城市的映射，便于按目的地查询天气 */
+const PLACE_ALIAS: Record<string, string> = { 虞山: '常熟' };
+
+/** 查找目的地坐标：先别名与精确匹配，再包含匹配 */
 function findCityCoords(destination?: string): { name: string; coords: [number, number] } | null {
   if (!destination) return null;
-  const text = destination.trim();
+  const text = PLACE_ALIAS[destination.trim()] || destination.trim();
   if (CITY_COORDS[text]) return { name: text, coords: CITY_COORDS[text] };
 
   const exact = Object.keys(CITY_COORDS).find((city) => text === city || text === `${city}市`);
