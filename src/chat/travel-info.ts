@@ -88,6 +88,10 @@ const CITY_COORDS: Record<string, [number, number]> = {
   凤凰: [27.9481, 109.5993], 敦煌: [40.1421, 94.6619], 阿勒泰: [47.8484, 88.1397],
   呼伦贝尔: [49.2119, 119.7657], 延吉: [42.9043, 129.5086], 北海: [21.4813, 109.119],
   西双版纳: [22.0077, 100.7978], 香格里拉: [27.8268, 99.7064], 稻城: [29.0378, 100.2986],
+  泰安: [36.2013, 117.0865], 乐山: [29.5522, 103.7656], 峨眉山: [29.5435, 103.3332],
+  华阴: [34.5736, 110.0925], 十堰: [32.6287, 110.7918], 池州: [30.6636, 117.491],
+  舟山: [29.9857, 122.2072], 湖州: [30.8942, 120.0863], 阿坝: [31.8994, 102.2246],
+  渭南: [34.4994, 109.5104], 绵阳: [31.467, 104.6795], 德阳: [31.1269, 104.3959],
 };
 
 /** 英文城市名别名，便于用户直接输入英文目的地时也能查天气 */
@@ -236,12 +240,23 @@ function findHolidays(range: DateRange): HolidayHit[] {
 }
 
 /** 山名/景区到中心城市的映射，便于按目的地查询天气 */
-const PLACE_ALIAS: Record<string, string> = { 虞山: '常熟' };
+const PLACE_ALIAS: Record<string, string> = {
+  虞山: '常熟', 西湖: '杭州', 灵隐寺: '杭州', 千岛湖: '杭州',
+  泰山: '泰安', 报国寺: '峨眉山', 峨眉山: '峨眉山', 伏虎寺: '峨眉山',
+  黄山: '黄山', 华山: '华阴', 莫干山: '湖州', 九华山: '池州',
+  武当山: '十堰', 普陀山: '舟山', 雁荡山: '温州', 九寨沟: '九寨沟',
+  兵马俑: '西安', 外滩: '上海', 故宫: '北京', 鼓浪屿: '厦门',
+  洱海: '大理', 玉龙雪山: '丽江', 布达拉宫: '拉萨', 黄龙: '阿坝',
+};
 
 /** 查找目的地坐标：先别名与精确匹配，再包含匹配 */
 function findCityCoords(destination?: string): { name: string; coords: [number, number] } | null {
   if (!destination) return null;
-  const text = PLACE_ALIAS[destination.trim()] || destination.trim();
+  const raw = destination.trim();
+  const aliasHit = Object.keys(PLACE_ALIAS)
+    .sort((a, b) => b.length - a.length)
+    .find((place) => raw === place || raw.includes(place));
+  const text = aliasHit ? PLACE_ALIAS[aliasHit] : raw;
   if (CITY_COORDS[text]) return { name: text, coords: CITY_COORDS[text] };
 
   const exact = Object.keys(CITY_COORDS).find((city) => text === city || text === `${city}市`);

@@ -11,6 +11,9 @@ test('extracts destination from free Chinese input', () => {
   assert.equal(extractDestination('元旦去杭州自驾3天'), '杭州');
   assert.equal(extractDestination('去云南玩5天'), '云南');
   assert.equal(extractDestination('我想爬泰山'), '泰山');
+  assert.equal(extractDestination('现在需要你制定一下旅游计划，我想去西湖'), '西湖');
+  assert.equal(extractDestination('现在需要你制定一下爬山计划，我想去报国寺'), '报国寺');
+  assert.equal(extractDestination('去峨眉山报国寺'), '峨眉山报国寺');
   assert.equal(extractDestination('目的地是常熟虞山'), '常熟虞山');
   assert.equal(extractDestination('2027-01-01 Chengdu 3 days self drive 6 hours'), 'Chengdu');
 });
