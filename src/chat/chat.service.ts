@@ -1,8 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import OpenAI from 'openai';
-import { GenerateRouteDto } from './dto/chat.dto';
-import { RESPONSE_SCHEMA, SYSTEM_PROMPT } from './prompts';
+import { GenerateRouteDto, TRAVEL_MODES, TripRequirement } from './dto/chat.dto';
+import { buildSystemPrompt, RESPONSE_SCHEMA } from './prompts';
 import { ChatMessage, normalizeAiContent, parseAiMessages } from './chat-response';
 import { buildTravelInfo, TravelInfoPayload } from './travel-info';
 import { extractDestination, extractDestinationFromHistory } from './destination';
@@ -66,10 +66,16 @@ export class ChatService {
     // 日期优先取结构化选择，其次从用户自由输入中解析
     const travelInfo = await buildTravelInfo(r?.date || dto.userInput, destination, r?.days);
 
+    // 对接新版 prompts：注入日期、已确认槽位与实时出行参考信息
+    const systemPrompt = buildSystemPrompt({
+      knownSlots: this.buildKnownSlots(r, destination, dto.userInput),
+      referenceInfo: travelInfo?.summaryLines?.join('\n'),
+    });
+
     const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
-      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'system', content: systemPrompt },
       ...(dto.history || []).map((h) => ({ role: h.role as 'user' | 'assistant', content: h.content })),
-      { role: 'user', content: this.buildUserContent(dto, travelInfo, destination) },
+      { role: 'user', content: this.buildUserContent(dto, destination) },
     ];
 
     const raw = await this.callWithFallback(messages);
@@ -84,7 +90,7 @@ export class ChatService {
         const retryMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
           {
             role: 'system',
-            content: `${SYSTEM_PROMPT}\n\n# 特别要求\n上一次回复只给了开场白，漏掉了路线。本次必须在 messages 中同时输出 1 条 text 开场白和 1 条完整 result（含 title、summary、totalDays、travelMode、days、tips）。`,
+            content: `${systemPrompt}\n\n# 特别要求\n上一次回复只给了开场白，漏掉了路线。本次必须在 messages 中同时输出 1 条 text 开场白和 1 条完整 result（含 title、summary、totalDays、travelMode、days、tips）。`,
           },
           ...messages.slice(1),
         ];
@@ -103,7 +109,7 @@ export class ChatService {
     if (raw.length > 800) {
       this.logger.warn('输出可能被截断或字段不合规，尝试精简重试一次');
       const retryMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
-        { role: 'system', content: `${SYSTEM_PROMPT}\n\n# 特别要求\n上次回复太长被截断，本次务必大幅精简：每天最多 3 个活动，备注可省略，总字数控制在 1200 字以内。` },
+        { role: 'system', content: `${systemPrompt}\n\n# 特别要求\n上次回复太长被截断，本次务必大幅精简：每天最多 3 个活动，备注可省略，总字数控制在 1200 字以内。` },
         ...messages.slice(1),
       ];
       const retryRaw = await this.callWithFallback(retryMessages);
@@ -197,11 +203,43 @@ export class ChatService {
     return text.slice(0, 500);
   }
 
-  private buildUserContent(
-    dto: GenerateRouteDto,
-    travelInfo: TravelInfoPayload | null,
+  /**
+   * 将 TripRequirement 与本轮输入映射为新提示词的槽位名，
+   * 注入「已确认槽位」防止模型重复追问（参考信息已由 buildSystemPrompt 注入，不再重复拼接）。
+   */
+  private buildKnownSlots(
+    r: TripRequirement | undefined,
     destination: string,
-  ): string {
+    userInput?: string,
+  ): Record<string, unknown> {
+    const slots: Record<string, unknown> = {};
+    if (destination) slots.destination = destination;
+    if (r?.date) slots.timeWindow = r.date;
+    if (r?.days) slots.days = r.days;
+    if (r?.travelMode) slots.travelMode = r.travelMode;
+    if (r?.hoursPerDay) slots.dailyHours = `${r.hoursPerDay}小时`;
+
+    const input = userInput || '';
+    if (!slots.days) {
+      const m = input.match(/(\d{1,2})\s*天(?:\d{1,2}\s*晚)?/);
+      if (m) slots.days = Number(m[1]);
+    }
+    if (!slots.timeWindow) {
+      const m = input.match(/今天|明天|后天|周末|下周|元旦|新年|春节|过年|除夕|清明|五一|劳动节|端午|中秋|国庆|十一|假期|\d{1,2}月\d{1,2}日|\d{4}-\d{1,2}-\d{1,2}/);
+      if (m) slots.timeWindow = m[0];
+    }
+    if (!slots.dailyHours) {
+      const m = input.match(/(\d{1,2}(?:[-~～至]\d{1,2})?)\s*小时/);
+      if (m) slots.dailyHours = `${m[1]}小时`;
+    }
+    if (!slots.travelMode) {
+      const mode = TRAVEL_MODES.find((item) => input.includes(item));
+      if (mode) slots.travelMode = mode;
+    }
+    return slots;
+  }
+
+  private buildUserContent(dto: GenerateRouteDto, destination: string): string {
     const r = dto.requirement;
     const parts: string[] = [];
 
@@ -227,9 +265,6 @@ export class ChatService {
     }
 
     if (dto.userInput) parts.push(`用户补充说：${dto.userInput}`);
-    if (travelInfo?.summaryLines?.length) {
-      parts.push('', '# 出行参考信息（系统实时查询，请据此制定计划）', ...travelInfo.summaryLines);
-    }
     if (!parts.length) parts.push('用户还没提供任何信息，请友好地引导他补充出行需求。');
 
     return parts.join('\n');
